@@ -1,0 +1,416 @@
+"""ThreadingHTTPServer application for the Lightious /api/lightious/v1 contract."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import secrets
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import crypto
+from .config import Config
+from .db import Database
+from .store import LightiousStore
+from .timestamps import format_timestamp, parse_timestamp, utcnow
+
+MAX_JSON_BODY_BYTES = 4096
+
+API_PREFIX = "/api/lightious/v1"
+
+# Complete 15-route device inventory from the old routing.cr.
+ROUTES: tuple[tuple[str, str], ...] = (
+    ("POST", f"{API_PREFIX}/pairings"),
+    ("GET", f"{API_PREFIX}/pairings/:id"),
+    ("POST", f"{API_PREFIX}/pairings/:id/activate"),
+    ("GET", f"{API_PREFIX}/sync"),
+    ("GET", f"{API_PREFIX}/feed"),
+    ("GET", f"{API_PREFIX}/history"),
+    ("POST", f"{API_PREFIX}/history/:id"),
+    ("GET", f"{API_PREFIX}/popular"),
+    ("GET", f"{API_PREFIX}/search"),
+    ("GET", f"{API_PREFIX}/channel-feed"),
+    ("GET", f"{API_PREFIX}/channels/:ucid/videos"),
+    ("GET", f"{API_PREFIX}/channels/:ucid/search"),
+    ("GET", f"{API_PREFIX}/videos/:id"),
+    ("GET", f"{API_PREFIX}/media"),
+    ("OPTIONS", f"{API_PREFIX}/media"),
+)
+
+_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("POST", re.compile(r"^/api/lightious/v1/pairings$"), "create_pairing"),
+    ("GET", re.compile(r"^/api/lightious/v1/pairings/(?P<id>[^/]+)$"), "pairing_status"),
+    (
+        "POST",
+        re.compile(r"^/api/lightious/v1/pairings/(?P<id>[^/]+)/activate$"),
+        "activate_pairing",
+    ),
+    ("GET", re.compile(r"^/api/lightious/v1/sync$"), "sync"),
+    ("GET", re.compile(r"^/api/lightious/v1/feed$"), "feed"),
+    ("GET", re.compile(r"^/api/lightious/v1/history$"), "history"),
+    ("POST", re.compile(r"^/api/lightious/v1/history/(?P<id>[^/]+)$"), "mark_watched"),
+    ("GET", re.compile(r"^/api/lightious/v1/popular$"), "popular"),
+    ("GET", re.compile(r"^/api/lightious/v1/search$"), "search"),
+    ("GET", re.compile(r"^/api/lightious/v1/channel-feed$"), "channel_feed"),
+    (
+        "GET",
+        re.compile(r"^/api/lightious/v1/channels/(?P<ucid>[^/]+)/videos$"),
+        "channel_videos",
+    ),
+    (
+        "GET",
+        re.compile(r"^/api/lightious/v1/channels/(?P<ucid>[^/]+)/search$"),
+        "channel_search",
+    ),
+    ("GET", re.compile(r"^/api/lightious/v1/videos/(?P<id>[^/]+)$"), "video"),
+    ("GET", re.compile(r"^/api/lightious/v1/media$"), "media"),
+    ("OPTIONS", re.compile(r"^/api/lightious/v1/media$"), "media_options"),
+)
+
+# Routes implemented in this foundation ticket. Any other known route still
+# requires a device bearer and then reports the old error shape until its own
+# ticket lands.
+IMPLEMENTED_ACTIONS = {
+    "create_pairing",
+    "pairing_status",
+    "activate_pairing",
+    "sync",
+}
+FIXED_DENY_ACTIONS = {"feed", "history", "popular", "search"}
+
+FIXED_DISCOVERY_DENIED_MESSAGE = "Open discovery is no longer available in Lightious."
+NOT_IMPLEMENTED_MESSAGE = "This endpoint is not available yet."
+
+BEARER_INVALID_HEADER = 'Bearer realm="Lightious", error="invalid_token"'
+MEDIA_INVALID_HEADER = 'Bearer realm="Lightious media", error="invalid_token"'
+
+
+class ApiResponse:
+    __slots__ = ("status", "payload", "headers", "raw_body")
+
+    def __init__(
+        self,
+        status: int,
+        payload: object | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        raw_body: bytes | None = None,
+    ) -> None:
+        self.status = status
+        self.payload = payload
+        self.headers = headers or {}
+        self.raw_body = raw_body
+
+
+def error_response(
+    status: int,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+    extra: dict[str, object] | None = None,
+) -> ApiResponse:
+    payload: dict[str, object] = {"error": message}
+    if extra:
+        payload.update(extra)
+    return ApiResponse(status, payload, headers=headers)
+
+
+def json_response(status: int, payload: object) -> ApiResponse:
+    return ApiResponse(status, payload)
+
+
+class LighthausApp:
+    """Route dispatcher plus device API handlers (no I/O server loop)."""
+
+    def __init__(self, config: Config, database: Database, tubehaus=None) -> None:
+        self.config = config
+        self.database = database
+        self.store = LightiousStore(database, config.hmac_key)
+        self.tubehaus = tubehaus
+
+    # --- routing ----------------------------------------------------------
+
+    def match(self, method: str, path: str):
+        method_upper = method.upper()
+        for route_method, pattern, action in _PATTERNS:
+            if route_method != method_upper:
+                continue
+            match = pattern.match(path)
+            if match:
+                return action, match.groupdict()
+        return None
+
+    def handle(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> ApiResponse:
+        normalized_headers = {
+            key.lower(): value for key, value in (headers or {}).items()
+        }
+        matched = self.match(method, path)
+        if matched is None:
+            return error_response(404, "Not found.")
+        action, params = matched
+
+        if action == "create_pairing":
+            return self.create_pairing(body)
+        if action == "pairing_status":
+            return self.pairing_status(params["id"], normalized_headers)
+        if action == "activate_pairing":
+            return self.activate_pairing(params["id"], normalized_headers)
+        if action == "media_options":
+            return ApiResponse(
+                204,
+                headers={"Allow": "GET, HEAD, OPTIONS", "Cache-Control": "no-store"},
+            )
+        if action == "media":
+            # Ticket 5 replaces this with signed-capability verification and the
+            # streaming Range proxy. Until then keep the old error shape.
+            return error_response(
+                401,
+                "Invalid or expired media capability.",
+                headers={"WWW-Authenticate": MEDIA_INVALID_HEADER},
+            )
+
+        device = self.authenticate_device(normalized_headers)
+        if device is None:
+            return error_response(
+                401,
+                "Invalid device credential.",
+                headers={"WWW-Authenticate": BEARER_INVALID_HEADER},
+            )
+
+        if action == "sync":
+            payload = self.store.build_sync_payload(device)
+            if payload is None:
+                return error_response(
+                    401,
+                    "Invalid device credential.",
+                    headers={"WWW-Authenticate": BEARER_INVALID_HEADER},
+                )
+            return json_response(200, payload)
+
+        if action in FIXED_DENY_ACTIONS:
+            return error_response(403, FIXED_DISCOVERY_DENIED_MESSAGE)
+
+        if action in IMPLEMENTED_ACTIONS:
+            # Unreachable: handled above without a device bearer.
+            return error_response(404, "Not found.")
+
+        # Known routes whose ticket has not landed yet keep the old error shape.
+        return error_response(501, NOT_IMPLEMENTED_MESSAGE)
+
+    # --- auth -------------------------------------------------------------
+
+    def authenticate_device(self, headers: dict[str, str]):
+        digest = crypto.authorization_bearer_digest(headers.get("authorization"))
+        if digest is None:
+            return None
+        return self.store.active_device(digest)
+
+    @staticmethod
+    def bearer_token(headers: dict[str, str]) -> str | None:
+        authorization = headers.get("authorization")
+        if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+            return None
+        token = authorization[len("Bearer ") :].strip()
+        return token or None
+
+    # --- pairing handlers -------------------------------------------------
+
+    def create_pairing(self, body: bytes) -> ApiResponse:
+        if len(body) > MAX_JSON_BODY_BYTES:
+            return error_response(400, "Invalid JSON body.")
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return error_response(400, "Invalid JSON body.")
+        if not isinstance(parsed, dict):
+            return error_response(400, "Invalid JSON body.")
+
+        raw_label = parsed.get("deviceLabel")
+        device_label = (
+            re.sub(r"[ \t\r\n\f\v]+", " ", raw_label).strip()
+            if isinstance(raw_label, str)
+            else ""
+        )
+        if not device_label or len(device_label.encode("utf-8")) > 64:
+            return error_response(400, "Device label must be between 1 and 64 bytes.")
+
+        bearer_digest = parsed.get("deviceBearerDigest")
+        if not crypto.valid_device_bearer_digest(bearer_digest):
+            return error_response(400, "Invalid device credential digest.")
+
+        try:
+            pairing_id, user_code, poll_secret, expires_at = self.store.create_pairing(
+                device_label,
+                bearer_digest,
+                ttl_minutes=self.config.pairing_ttl_minutes,
+            )
+        except sqlite3.Error:
+            return error_response(409, "Could not create a unique pairing. Try again.")
+
+        return json_response(
+            201,
+            {
+                "pairingId": pairing_id,
+                "userCode": user_code,
+                "pollSecret": poll_secret,
+                "verificationUrl": self.config.verification_url,
+                "expiresAt": _rfc3339(expires_at),
+            },
+        )
+
+    def pairing_status(self, pairing_id: str, headers: dict[str, str]) -> ApiResponse:
+        secret = self.bearer_token(headers)
+        digest = crypto.poll_secret_digest(self.config.hmac_key, secret) if secret else None
+        if digest is None:
+            return error_response(401, "Invalid pairing credential.")
+
+        pairing = self.store.pairing_status(pairing_id, digest)
+        if pairing is None:
+            return error_response(404, "Pairing not found.")
+
+        now = utcnow()
+        if parse_timestamp(pairing.expires_at) <= now and pairing.state != "consumed":
+            state = "expired"
+        elif pairing.state == "created":
+            state = "pending"
+        else:
+            state = pairing.state
+
+        payload: dict[str, object] = {
+            "state": state,
+            "deviceLabel": pairing.device_label,
+            "expiresAt": pairing.expires_at,
+        }
+        if pairing.claimed_account_label is not None:
+            payload["account"] = crypto.account_display(pairing.claimed_account_label)
+        return json_response(200, payload)
+
+    def activate_pairing(self, pairing_id: str, headers: dict[str, str]) -> ApiResponse:
+        secret = self.bearer_token(headers)
+        digest = crypto.poll_secret_digest(self.config.hmac_key, secret) if secret else None
+        if digest is None:
+            return error_response(401, "Invalid pairing credential.")
+
+        device = self.store.activate_pairing(
+            pairing_id,
+            digest,
+            secrets.token_hex(16),
+            utcnow(),
+        )
+        if device is None:
+            return error_response(409, "Pairing is not approved or has expired.")
+        return json_response(
+            200,
+            {
+                "deviceId": device.id,
+                "account": crypto.account_display(device.account_label),
+            },
+        )
+
+
+def _rfc3339(moment) -> str:
+    return format_timestamp(moment)
+
+
+class LighthausHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, app: LighthausApp, max_threads: int = 32) -> None:
+        super().__init__(server_address, LighthausRequestHandler)
+        self.app = app
+        self._thread_slots = threading.BoundedSemaphore(max_threads)
+
+    def process_request(self, request, client_address):
+        if not self._thread_slots.acquire(timeout=5.0):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._thread_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._thread_slots.release()
+
+
+class LighthausRequestHandler(BaseHTTPRequestHandler):
+    server_version = "Lighthaus"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urlsplit(self.path)
+        body = b""
+        if method in {"POST", "PUT", "PATCH"}:
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if length > 0:
+                body = self.rfile.read(min(length, 64 * 1024))
+        headers = {key: value for key, value in self.headers.items()}
+        response = self.server.app.handle(method, parsed.path, headers=headers, body=body)
+        self._send(response, method)
+
+    def _send(self, response: ApiResponse, method: str) -> None:
+        status = response.status
+        if response.raw_body is not None:
+            payload_bytes = response.raw_body
+        elif response.payload is not None:
+            payload_bytes = json.dumps(response.payload, separators=(",", ":")).encode("utf-8")
+        else:
+            payload_bytes = b""
+        self.send_response(status)
+        for key, value in response.headers.items():
+            if key.lower() == "cache-control":
+                continue
+            self.send_header(key, value)
+        if response.payload is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", response.headers.get("Cache-Control", "no-store"))
+        self.send_header("Content-Length", str(len(payload_bytes)))
+        self.end_headers()
+        if method != "HEAD" and payload_bytes:
+            self.wfile.write(payload_bytes)
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch("OPTIONS")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
+    def log_message(self, format: str, *args) -> None:
+        # Never log query strings, headers or request bodies.
+        message = (format % args).split("?", 1)[0]
+        logging.getLogger("lighthaus.http").info("%s %s", self.address_string(), message)
