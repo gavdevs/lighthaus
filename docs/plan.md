@@ -193,7 +193,7 @@ record the gap in the ticket, use the narrowest compatible fallback, and ask the
 ## 6. Verification
 
 Automated gates in every card: `python3 -m unittest discover -s tests -v` and
-`python3 -m compileall lighthaus tools`. Integration tests run a fake TubeHaus HTTP
+`python3 -m compileall -q lighthaus` (include `tools` once it exists). Integration tests run a fake TubeHaus HTTP
 server (stdlib) that serves canned Invidious-shaped JSON and Range-capable bytes; no live
 Google/YouTube/TubeHaus calls in unit tests.
 
