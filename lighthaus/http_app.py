@@ -101,7 +101,7 @@ MEDIA_INVALID_HEADER = 'Bearer realm="Lightious media", error="invalid_token"'
 
 
 class ApiResponse:
-    __slots__ = ("status", "payload", "headers", "raw_body")
+    __slots__ = ("status", "payload", "headers", "raw_body", "content_type")
 
     def __init__(
         self,
@@ -110,11 +110,13 @@ class ApiResponse:
         *,
         headers: dict[str, str] | None = None,
         raw_body: bytes | None = None,
+        content_type: str | None = None,
     ) -> None:
         self.status = status
         self.payload = payload
         self.headers = headers or {}
         self.raw_body = raw_body
+        self.content_type = content_type
 
 
 def error_response(
@@ -132,6 +134,23 @@ def error_response(
 
 def json_response(status: int, payload: object) -> ApiResponse:
     return ApiResponse(status, payload)
+
+
+def _hide_route(path: str, method: str) -> ApiResponse:
+    """Mirror the old lockdown_handler.hide_route 404 response."""
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+    }
+    if path.startswith("/api/"):
+        return ApiResponse(404, {"error": "Not found."}, headers=headers)
+    return ApiResponse(
+        404,
+        headers=headers,
+        raw_body=b"Not found.",
+        # The old handler skipped the body content type on HEAD as well.
+        content_type=None if method == "HEAD" else "text/plain; charset=utf-8",
+    )
 
 
 class LighthausApp:
@@ -177,7 +196,7 @@ class LighthausApp:
             if path == f"{API_PREFIX}/media" and method.upper() != "OPTIONS":
                 # Old allowlist: media methods other than GET/HEAD/OPTIONS are
                 # Deny -> hide_route 404, never the device-bearer check.
-                return error_response(404, "Not found.")
+                return _hide_route(path, method.upper())
             if (
                 (path.startswith(f"{API_PREFIX}/") or path == API_PREFIX)
                 and method.upper() != "OPTIONS"
@@ -191,7 +210,7 @@ class LighthausApp:
                         "Invalid device credential.",
                         headers={"WWW-Authenticate": BEARER_INVALID_HEADER},
                     )
-            return error_response(404, "Not found.")
+            return _hide_route(path, method.upper())
         action, params = matched
 
         if action == "create_pairing":
@@ -378,10 +397,13 @@ class LighthausHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, app: LighthausApp, max_threads: int = 32) -> None:
         super().__init__(server_address, LighthausRequestHandler)
         self.app = app
+        self.max_threads = max_threads
         self._thread_slots = threading.BoundedSemaphore(max_threads)
 
     def process_request(self, request, client_address):
-        if not self._thread_slots.acquire(timeout=5.0):
+        # Never block the accept loop behind a full worker pool: stalled
+        # clients must not pin new connections in the listen backlog.
+        if not self._thread_slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
         try:
@@ -401,6 +423,10 @@ class LighthausRequestHandler(BaseHTTPRequestHandler):
     server_version = "Lighthaus"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    # Socket timeout per read/write: a client stalling mid-header or
+    # mid-declared-body cannot hold a worker forever (BaseHTTPRequestHandler
+    # closes the connection on TimeoutError).
+    timeout = 15.0
 
     def _dispatch(self, method: str) -> None:
         parsed = urlsplit(self.path)
@@ -484,14 +510,19 @@ class LighthausRequestHandler(BaseHTTPRequestHandler):
             if key.lower() == "cache-control":
                 continue
             self.send_header(key, value)
-        if response.payload is not None:
-            self.send_header("Content-Type", "application/json")
+        content_type = response.content_type
+        if content_type is None and response.payload is not None:
+            content_type = "application/json"
+        if content_type is not None:
+            self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", response.headers.get("Cache-Control", "no-store"))
-        self.send_header("Content-Length", str(len(payload_bytes)))
+        if not (status == 204 or 100 <= status < 200):
+            # RFC 7230 §3.3.2 forbids Content-Length on 1xx and 204 responses.
+            self.send_header("Content-Length", str(len(payload_bytes)))
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
-        if method != "HEAD" and payload_bytes:
+        if method != "HEAD" and payload_bytes and not (status == 204 or 100 <= status < 200):
             self.wfile.write(payload_bytes)
 
     def do_GET(self) -> None:

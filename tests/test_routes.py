@@ -103,6 +103,8 @@ class RouteBehaviourTests(ServerTestCase):
         self.assertEqual(raw, b"")
         self.assertEqual(headers["Allow"], "GET, HEAD, OPTIONS")
         self.assertEqual(headers["Cache-Control"], "no-store")
+        # RFC 7230 §3.3.2: no Content-Length on a 204 response.
+        self.assertIsNone(headers["Content-Length"])
 
         status, headers, payload = self.request_json("GET", "/api/lightious/v1/media")
         self.assertEqual(status, 401)
@@ -112,10 +114,8 @@ class RouteBehaviourTests(ServerTestCase):
             'Bearer realm="Lightious media", error="invalid_token"',
         )
 
-    def test_unknown_routes_and_methods_404(self) -> None:
+    def test_unknown_api_routes_and_methods_404(self) -> None:
         cases = [
-            ("GET", "/"),
-            ("GET", "/lightious"),
             ("GET", "/api/lightious/v1"),
             ("GET", "/api/lightious/v1/future-endpoint"),
             ("GET", "/api/lightious/v1/pairings"),
@@ -125,9 +125,37 @@ class RouteBehaviourTests(ServerTestCase):
             ("GET", "/api/v1/search?q=x"),
         ]
         for method, path in cases:
-            status, _, payload = self.request_json(method, path, headers=self.headers)
+            status, headers, payload = self.request_json(
+                method, path, headers=self.headers
+            )
             self.assertEqual(status, 404, f"{method} {path}")
             self.assertEqual(payload, {"error": "Not found."}, f"{method} {path}")
+            self.assertEqual(headers["Content-Type"], "application/json", path)
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow", path)
+            self.assertEqual(headers["Cache-Control"], "no-store", path)
+
+    def test_non_api_unknown_routes_match_old_hide_route(self) -> None:
+        for method, path in (
+            ("GET", "/"),
+            ("GET", "/lightious"),
+            ("GET", "/lightious/library"),
+            ("GET", "/robots.txt"),
+            ("POST", "/somewhere/else"),
+        ):
+            status, headers, raw = self.request(method, path, headers=self.headers)
+            self.assertEqual(status, 404, f"{method} {path}")
+            self.assertEqual(raw, b"Not found.", f"{method} {path}")
+            self.assertEqual(
+                headers["Content-Type"], "text/plain; charset=utf-8", path
+            )
+            self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow", path)
+            self.assertEqual(headers["Cache-Control"], "no-store", path)
+
+        status, headers, raw = self.request("HEAD", "/")
+        self.assertEqual(status, 404)
+        self.assertEqual(raw, b"")
+        self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+        self.assertIsNone(headers["Content-Type"])
 
     def test_unknown_lightious_api_paths_require_device_bearer_first(self) -> None:
         for method, path in (
@@ -248,6 +276,52 @@ class RouteBehaviourTests(ServerTestCase):
         self.assertEqual(status, 200)
         self.assertNotIn(self.config.hmac_key, str(sync_payload))
         self.assertNotIn(self.bearer, str(sync_payload))
+
+
+class RequestTimeoutTests(ServerTestCase):
+    def setUp(self) -> None:
+        from lighthaus.http_app import LighthausRequestHandler
+
+        super().setUp()
+        self._original_timeout = LighthausRequestHandler.timeout
+        LighthausRequestHandler.timeout = 0.3
+        self.addCleanup(setattr, LighthausRequestHandler, "timeout", self._original_timeout)
+
+    def test_stalled_client_does_not_pin_worker_or_block_accept_loop(self) -> None:
+        import time
+
+        # Fill every worker slot with clients that connect and never send a
+        # request line; the accept loop must reject the next connection
+        # immediately instead of blocking for a worker slot.
+        stalled = []
+        try:
+            for _ in range(self.server.max_threads):
+                sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                stalled.append(sock)
+            time.sleep(0.2)
+            started = time.monotonic()
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as extra:
+                extra.sendall(
+                    b"GET /api/lightious/v1/feed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                extra.settimeout(5)
+                data = extra.recv(1024)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(data, b"")
+        finally:
+            for sock in stalled:
+                sock.close()
+
+        # The handler socket timeout releases every pinned worker, so the
+        # server serves requests again well before the default 15s.
+        deadline = time.monotonic() + 5.0
+        status = None
+        while time.monotonic() < deadline:
+            status, _, _ = self.request_json("GET", "/api/lightious/v1/feed")
+            if status == 401:
+                break
+            time.sleep(0.05)
+        self.assertEqual(status, 401)
 
 
 class RequestFramingTests(ServerTestCase):

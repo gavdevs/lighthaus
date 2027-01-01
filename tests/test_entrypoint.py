@@ -166,10 +166,16 @@ class EntrypointTests(unittest.TestCase):
             self.assertNotIn("Traceback", result.stdout)
 
     def test_malformed_admin_hash_exits_cleanly_without_traceback(self) -> None:
+        from lighthaus.passwords import _b64encode
+
+        salt = _b64encode(b"\x01" * 16)
+        digest = _b64encode(b"\x02" * 32)
         for bad in (
             "scrypt$a$b$c$d",
             "scrypt$16384$8$1$c2FsdA",
             "scrypt$16384$8$1$c2FsdA$aGFzaA$extra",
+            f"scrypt$n=65536,r=8,p=1${salt}${digest}",
+            f"scrypt$n=16384,r=64,p=1${salt}${digest}",
         ):
             self.env["LIGHTHAUS_ADMIN_PASSWORD_HASH"] = bad
             result = self._run("--check-config")

@@ -180,6 +180,66 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(verify_password("wrong password", encoded))
         self.assertFalse(verify_password("correct horse battery staple", "not-a-hash"))
 
+    def test_accepted_scrypt_hashes_verify_and_over_budget_params_rejected(self) -> None:
+        import hashlib
+
+        from lighthaus.passwords import (
+            SCRYPT_MAXMEM,
+            ScryptHashError,
+            _b64encode,
+            parse_scrypt_hash,
+            validate_scrypt_hash,
+            verify_password,
+        )
+
+        salt = b"\x07" * 16
+        password = "operator password"
+
+        def encode(n: int, r: int, p: int) -> str:
+            digest = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=n,
+                r=r,
+                p=p,
+                dklen=32,
+                maxmem=SCRYPT_MAXMEM,
+            )
+            return f"scrypt$n={n},r={r},p={p}${_b64encode(salt)}${_b64encode(digest)}"
+
+        # Stronger-than-default parameters that fit the verification budget
+        # must be accepted and round-trip through verify_password.
+        for n, r, p in ((32768, 8, 1), (16384, 31, 1), (16384, 8, 16), (32768, 8, 16)):
+            encoded = encode(n, r, p)
+            validate_scrypt_hash(encoded)
+            self.assertEqual(parse_scrypt_hash(encoded)[:3], (n, r, p))
+            self.assertTrue(verify_password(password, encoded), (n, r, p))
+            self.assertFalse(verify_password("wrong password", encoded), (n, r, p))
+            env = valid_env()
+            env["LIGHTHAUS_ADMIN_PASSWORD_HASH"] = encoded
+            self.assertEqual(Config.from_env(env).admin_password_hash, encoded)
+
+        # Parameters OpenSSL's maxmem cannot compute must be rejected by the
+        # parser and by Config.from_env rather than accepted then failing login.
+        excess = [
+            f"scrypt$n=65536,r=8,p=1${_b64encode(salt)}${_b64encode(b'h' * 32)}",
+            f"scrypt$n=16384,r=32,p=1${_b64encode(salt)}${_b64encode(b'h' * 32)}",
+            f"scrypt$n=16384,r=64,p=1${_b64encode(salt)}${_b64encode(b'h' * 32)}",
+            f"scrypt$n={1 << 20},r=8,p=1${_b64encode(salt)}${_b64encode(b'h' * 32)}",
+            f"scrypt$n=16384,r=8,p={64}${_b64encode(salt)}${_b64encode(b'h' * 32)}",
+        ]
+        for encoded in excess:
+            with self.assertRaises(ScryptHashError, msg=encoded):
+                parse_scrypt_hash(encoded)
+            self.assertFalse(verify_password(password, encoded), encoded)
+            env = valid_env()
+            env["LIGHTHAUS_ADMIN_PASSWORD_HASH"] = encoded
+            with self.assertRaises(ConfigError, msg=encoded):
+                Config.from_env(env)
+
+        # Every accepted parse must be within the budget verify_password uses.
+        self.assertLessEqual(128 * 31 * (16384 + 1 + 2), SCRYPT_MAXMEM)
+
 
 if __name__ == "__main__":
     unittest.main()

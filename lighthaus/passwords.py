@@ -20,6 +20,14 @@ MIN_SCRYPT_P = 1
 MAX_SCRYPT_P = 16
 MIN_SALT_BYTES = 16
 MIN_HASH_BYTES = 32
+# Both hash generation and verification run with this memory ceiling, so the
+# parser rejects any parameter set that could not be verified.
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+
+
+def _scrypt_memory_cost(n: int, r: int, p: int) -> int:
+    """OpenSSL's scrypt memory budget: 128*r*(N+p+2)."""
+    return 128 * r * (n + p + 2)
 
 
 class ScryptHashError(ValueError):
@@ -52,7 +60,7 @@ def hash_password(password: str, *, salt: bytes | None = None) -> str:
         r=SCRYPT_R,
         p=SCRYPT_P,
         dklen=SCRYPT_DKLEN,
-        maxmem=64 * 1024 * 1024,
+        maxmem=SCRYPT_MAXMEM,
     )
     return (
         f"scrypt$n={SCRYPT_N},r={SCRYPT_R},p={SCRYPT_P}$"
@@ -126,6 +134,8 @@ def parse_scrypt_hash(encoded: str) -> tuple[int, int, int, bytes, bytes]:
         raise ScryptHashError("weak scrypt parameters")
     if p < MIN_SCRYPT_P or p > MAX_SCRYPT_P:
         raise ScryptHashError("weak scrypt parameters")
+    if _scrypt_memory_cost(n, r, p) > SCRYPT_MAXMEM:
+        raise ScryptHashError("scrypt parameters exceed the memory budget")
 
     salt = _b64decode(salt_text)
     digest = _b64decode(hash_text)
@@ -155,7 +165,7 @@ def verify_password(password: str, encoded: str) -> bool:
             r=r,
             p=p,
             dklen=len(expected),
-            maxmem=64 * 1024 * 1024,
+            maxmem=SCRYPT_MAXMEM,
         )
     except (ValueError, MemoryError):
         return False

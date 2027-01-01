@@ -154,6 +154,27 @@ class TubeHausClientTests(unittest.TestCase):
         self.assertIsNone(exc.__context__)
         self.assertFalse(hasattr(exc, "doc"))
 
+    def test_http_error_and_unreachable_errors_do_not_retain_url_context(self) -> None:
+        self.fake.failures = [500]
+        client = TubeHausClient(self.fake.url, max_retries=0, backoff=0)
+        with self.assertRaises(TubeHausError) as context:
+            client.get_json("/api/v1/stats")
+        exc = context.exception
+        self.assertEqual(exc.status, 500)
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertNotIn("127.0.0.1", repr(exc))
+
+        unreachable = TubeHausClient(
+            "http://127.0.0.1:1", timeout=0.2, max_retries=0, backoff=0
+        )
+        with self.assertRaises(TubeHausError) as context:
+            unreachable.get_json("/api/v1/stats")
+        exc = context.exception
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertNotIn("127.0.0.1", repr(exc))
+
     def test_path_traversal_and_off_origin_paths_rejected(self) -> None:
         client = TubeHausClient(self.fake.url, backoff=0)
         for bad in (

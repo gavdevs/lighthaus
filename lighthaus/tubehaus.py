@@ -154,7 +154,8 @@ class TubeHausClient:
                     exc.read(1024)
                 except Exception:
                     pass
-                exc.close()
+                finally:
+                    exc.close()
                 if status in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
                     last_error = TubeHausError(
                         "TubeHaus is temporarily unavailable.", status=status
@@ -162,24 +163,29 @@ class TubeHausClient:
                     self._sleep_before_retry(attempt)
                     continue
                 if status == 404:
-                    raise TubeHausError("TubeHaus resource was not found.", status=status) from None
-                raise TubeHausError(
-                    "TubeHaus request failed.", status=status
-                ) from None
+                    error: TubeHausError | None = TubeHausError(
+                        "TubeHaus resource was not found.", status=status
+                    )
+                else:
+                    error = TubeHausError("TubeHaus request failed.", status=status)
             except TubeHausError:
                 raise
-            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError):
                 if attempt + 1 < attempts:
                     last_error = TubeHausError("TubeHaus is temporarily unavailable.")
                     self._sleep_before_retry(attempt)
                     continue
-                raise TubeHausError("TubeHaus is unreachable.") from None
+                error = TubeHausError("TubeHaus is unreachable.")
             except (http.client.HTTPException, OSError):
                 if attempt + 1 < attempts:
                     last_error = TubeHausError("TubeHaus is temporarily unavailable.")
                     self._sleep_before_retry(attempt)
                     continue
-                raise TubeHausError("TubeHaus request failed.") from None
+                error = TubeHausError("TubeHaus request failed.")
+            # Raised outside every except block so neither __cause__ nor
+            # __context__ (for URLError/HTTPError, whose .url/.headers carry
+            # upstream details) is retained on the sanitized error.
+            raise error
         raise last_error or TubeHausError("TubeHaus request failed.")
 
     def _sleep_before_retry(self, attempt: int) -> None:
