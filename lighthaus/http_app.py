@@ -161,6 +161,19 @@ class LighthausApp:
         }
         matched = self.match(method, path)
         if matched is None:
+            if (
+                (path.startswith(f"{API_PREFIX}/") or path == API_PREFIX)
+                and method.upper() != "OPTIONS"
+            ):
+                # The old middleware required a device bearer for every
+                # Lightious API path that was not a public pairing/media
+                # route, before routing decided 404. OPTIONS stayed public.
+                if self.authenticate_device(normalized_headers) is None:
+                    return error_response(
+                        401,
+                        "Invalid device credential.",
+                        headers={"WWW-Authenticate": BEARER_INVALID_HEADER},
+                    )
             return error_response(404, "Not found.")
         action, params = matched
 

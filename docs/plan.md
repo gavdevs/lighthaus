@@ -138,6 +138,13 @@ Decisions:
      hex HMAC-SHA256): `lightious:media-capability:v1\0device\0video\0author\0kind\0expires\0source`
      (author may be empty) and
      `lightious:channel-continuation:v1\0device\0channel\0expires\0continuation`.
+   - Pairing route access mirrors the old `DeviceAuthorization` allowlist: only
+     `/api/lightious/v1/pairings/[0-9a-f]{32}` (GET/HEAD) and
+     `/api/lightious/v1/pairings/[0-9a-f]{32}/activate` (POST) are public pairing routes;
+     any other `/api/lightious/v1/*` path (including a malformed pairing id) requires a
+     device bearer first and then falls through to the handler or 404. `OPTIONS` stays
+     public. `POST /pairings` abuse throttling (429 + `Retry-After`) from the old fork is
+     not ported in ticket 1.
 6. **Media URLs are capabilities, never TubeHaus URLs.** HMAC-SHA256 over device, video,
    kind (audio/video/muxed), selected format, issue/expiry. The `/media` handler verifies
    signature, expiry, device revocation, current grant and current playback policy on

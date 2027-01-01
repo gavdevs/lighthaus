@@ -91,12 +91,21 @@ def parse_scrypt_hash(encoded: str) -> tuple[int, int, int, bytes, bytes]:
         raise ScryptHashError("unsupported hash format")
 
     n = r = p = None
+    seen: set[str] = set()
     for item in params.split(","):
         if "=" not in item:
             raise ScryptHashError("malformed scrypt parameters")
         key, raw = item.split("=", 1)
-        if not raw.isdigit():
+        if key not in {"n", "r", "p", "ln"}:
+            raise ScryptHashError("unsupported scrypt parameter")
+        # ASCII digits only: str.isdigit() accepts superscripts and other
+        # Unicode numerals, and int() rejects very long digit strings.
+        if not raw.isascii() or not raw.isdigit() or len(raw) > 10:
             raise ScryptHashError("malformed scrypt parameters")
+        bucket = "n" if key == "ln" else key
+        if bucket in seen:
+            raise ScryptHashError("duplicate scrypt parameter")
+        seen.add(bucket)
         number = int(raw)
         if key == "n":
             n = number
@@ -104,12 +113,10 @@ def parse_scrypt_hash(encoded: str) -> tuple[int, int, int, bytes, bytes]:
             r = number
         elif key == "p":
             p = number
-        elif key == "ln":
+        else:
             if number < 1 or number > 24:
                 raise ScryptHashError("weak scrypt parameters")
             n = 1 << number
-        else:
-            raise ScryptHashError("unsupported scrypt parameter")
 
     if n is None or r is None or p is None:
         raise ScryptHashError("missing scrypt parameters")

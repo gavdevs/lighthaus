@@ -128,6 +128,24 @@ class RouteBehaviourTests(ServerTestCase):
             self.assertEqual(status, 404, f"{method} {path}")
             self.assertEqual(payload, {"error": "Not found."}, f"{method} {path}")
 
+    def test_unknown_lightious_api_paths_require_device_bearer_first(self) -> None:
+        for method, path in (
+            ("GET", "/api/lightious/v1"),
+            ("GET", "/api/lightious/v1/future-endpoint"),
+            ("DELETE", "/api/lightious/v1/sync"),
+            ("POST", "/api/lightious/v1/sync"),
+        ):
+            status, headers, payload = self.request_json(method, path)
+            self.assertEqual(status, 401, f"{method} {path}")
+            self.assertEqual(payload, {"error": "Invalid device credential."})
+            self.assertEqual(
+                headers["WWW-Authenticate"],
+                'Bearer realm="Lightious", error="invalid_token"',
+            )
+            status, _, payload = self.request_json(method, path, headers=self.headers)
+            self.assertEqual(status, 404, f"{method} {path}")
+            self.assertEqual(payload, {"error": "Not found."})
+
     def test_all_device_routes_reject_missing_bearer(self) -> None:
         routes = [
             ("GET", "/api/lightious/v1/sync"),

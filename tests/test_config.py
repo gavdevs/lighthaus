@@ -91,6 +91,14 @@ class ConfigTests(unittest.TestCase):
             "scrypt$16384$8$1$c2FsdA",
             "scrypt$16384$8$1$c2FsdA$aGFzaA$extra",
             f"scrypt$nope$8$1${salt}${digest}",
+            f"scrypt$n=²,r=8,p=1${salt}${digest}",
+            f"scrypt$n={'1' * 5000},r=8,p=1${salt}${digest}",
+            f"scrypt$n=16384,n=16384,r=8,p=1${salt}${digest}",
+            f"scrypt$n=16384,ln=14,r=8,p=1${salt}${digest}",
+            f"scrypt$ln=14,n=16384,r=8,p=1${salt}${digest}",
+            f"scrypt$n=16384,r=8,p=1,${salt}${digest}",
+            f"scrypt$n=16384,r=8,p=1${salt}",
+            f"scrypt$16384$8${salt}${digest}",
         )
         for bad in malformed:
             with self.assertRaises(ConfigError, msg=bad):
