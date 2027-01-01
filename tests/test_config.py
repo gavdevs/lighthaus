@@ -219,8 +219,9 @@ class ConfigTests(unittest.TestCase):
             env["LIGHTHAUS_ADMIN_PASSWORD_HASH"] = encoded
             self.assertEqual(Config.from_env(env).admin_password_hash, encoded)
 
-        # Parameters OpenSSL's maxmem cannot compute must be rejected by the
-        # parser and by Config.from_env rather than accepted then failing login.
+        # Parameters OpenSSL's maxmem cannot compute (or that exceed the
+        # advertised range) must be rejected by the parser and by
+        # Config.from_env rather than accepted then failing login.
         excess = [
             f"scrypt$n=65536,r=8,p=1${_b64encode(salt)}${_b64encode(b'h' * 32)}",
             f"scrypt$n=16384,r=32,p=1${_b64encode(salt)}${_b64encode(b'h' * 32)}",
@@ -237,7 +238,8 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=encoded):
                 Config.from_env(env)
 
-        # Every accepted parse must be within the budget verify_password uses.
+        # The largest accepted r at the default n still fits the verification
+        # budget that verify_password uses.
         self.assertLessEqual(128 * 31 * (16384 + 1 + 2), SCRYPT_MAXMEM)
 
 

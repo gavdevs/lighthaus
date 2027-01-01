@@ -298,16 +298,24 @@ class RequestTimeoutTests(ServerTestCase):
             for _ in range(self.server.max_threads):
                 sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
                 stalled.append(sock)
-            time.sleep(0.2)
-            started = time.monotonic()
-            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as extra:
-                extra.sendall(
-                    b"GET /api/lightious/v1/feed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-                )
-                extra.settimeout(5)
-                data = extra.recv(1024)
-            self.assertLess(time.monotonic() - started, 2.0)
-            self.assertEqual(data, b"")
+            # Poll until the pool is observably full: the first connection
+            # that is closed with no response proves every slot is held.
+            deadline = time.monotonic() + 5.0
+            while True:
+                self.assertLess(time.monotonic(), deadline)
+                started = time.monotonic()
+                with socket.create_connection(
+                    ("127.0.0.1", self.port), timeout=5
+                ) as extra:
+                    extra.sendall(
+                        b"GET /api/lightious/v1/feed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                    )
+                    extra.settimeout(5)
+                    data = extra.recv(1024)
+                self.assertLess(time.monotonic() - started, 2.0)
+                if data == b"":
+                    break
+                time.sleep(0.05)
         finally:
             for sock in stalled:
                 sock.close()
