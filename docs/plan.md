@@ -49,7 +49,7 @@ From the LP3 app `~/Projects/light/lightious` (0.4.0) and server fork
   - `GET /api/lightious/v1/channels/:ucid/videos`
   - `GET /api/lightious/v1/channels/:ucid/search`
   - `GET /api/lightious/v1/videos/:id`
-  - `GET` + `OPTIONS /api/lightious/v1/media`
+  - `GET` + `HEAD` + `OPTIONS /api/lightious/v1/media`
 - `sync` returns `deviceId, account, revision, mode, channelFeedLimit, hideWatched,
   blockedVideoIds, items, channels, playlists` (playlists embed their items). `/sync`
   is the app's source of truth; the server never pushes.
@@ -122,6 +122,30 @@ Decisions:
    `media_capability.cr`, `channel_feed.cr`, `channel_continuation.cr` and
    `shorts_policy.cr` are the reference. Tests are written from them and from captured
    response shapes, not from memory.
+   - Pairing failed-attempt semantics (ticket 1; the old fork's `failed_attempts`
+     column was unused, so this is Lighthaus's documented choice): a wrong poll secret
+     presented with an existing pairing id (poll status or activate) increments
+     `failed_attempts` on that pairing row while leaving the response identical to the
+     old error shape (404 on status, 409 on activate). At 5 failed attempts the pairing
+     transitions to state `rejected`; a rejected pairing reports `rejected` to a
+     valid poll secret, can no longer be claimed or activated, and is removed by the
+     ordinary expired-pairing cleanup once its `expires_at` passes.
+   - Pairing crypto layouts match the old Crystal code byte-for-byte: user-code digest
+     `HMAC-SHA256(hmac_key, "lightious:user-code:v1\0" + normalized_code)`, poll-secret
+     digest `HMAC-SHA256(hmac_key, "lightious:poll-secret:v1\0" + poll_secret)`, device
+     bearer digest unkeyed `SHA-256(bearer)` hex. Later media capability and channel
+     continuation signatures use the same NUL-joined domain layout (`domain\0device\0...\0`,
+     hex HMAC-SHA256): `lightious:media-capability:v1\0device\0video\0author\0kind\0expires\0source`
+     (author may be empty) and
+     `lightious:channel-continuation:v1\0device\0channel\0expires\0continuation`.
+   - Pairing route access mirrors the old `DeviceAuthorization` allowlist: only
+     `/api/lightious/v1/pairings/[0-9a-f]{32}` (GET/HEAD) and
+     `/api/lightious/v1/pairings/[0-9a-f]{32}/activate` (POST) are public pairing routes;
+     any other `/api/lightious/v1/*` path (including a malformed pairing id) requires a
+     device bearer first and then falls through to the handler or 404. `/api/lightious/v1/media`
+     GET/HEAD goes through the media-capability path (never the device bearer), and
+     `OPTIONS` stays public. `POST /pairings` abuse throttling (429 + `Retry-After`) from the old fork is
+     not ported in ticket 1.
 6. **Media URLs are capabilities, never TubeHaus URLs.** HMAC-SHA256 over device, video,
    kind (audio/video/muxed), selected format, issue/expiry. The `/media` handler verifies
    signature, expiry, device revocation, current grant and current playback policy on
