@@ -66,10 +66,11 @@ def parse_scrypt_hash(encoded: str) -> tuple[int, int, int, bytes, bytes]:
     Accepted forms (all use scrypt with strong-enough parameters):
 
     - ``scrypt$n=16384,r=8,p=1$<salt>$<hash>`` (the canonical Lighthaus form)
-    - ``scrypt$16384$8$1$<salt>$<hash>``
     - ``scrypt$ln=14,r=8,p=1$<salt>$<hash>`` (log2 cost form)
+    - ``scrypt$16384$8$1$<salt>$<hash>`` (positional n/r/p form)
 
-    Salt and hash are unpadded URL-safe base64.
+    Salt and hash are unpadded URL-safe base64. Every malformed input raises
+    ``ScryptHashError``; callers never see a bare ``ValueError``.
     """
 
     if not isinstance(encoded, str):
@@ -83,7 +84,7 @@ def parse_scrypt_hash(encoded: str) -> tuple[int, int, int, bytes, bytes]:
 
     if len(parts) == 4:
         _, params, salt_text, hash_text = parts
-    elif len(parts) == 5:
+    elif len(parts) == 6:
         _, n_text, r_text, p_text, salt_text, hash_text = parts
         params = f"n={n_text},r={r_text},p={p_text}"
     else:

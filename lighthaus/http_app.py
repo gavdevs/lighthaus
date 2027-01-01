@@ -40,6 +40,11 @@ ROUTES: tuple[tuple[str, str], ...] = (
     ("OPTIONS", f"{API_PREFIX}/media"),
 )
 
+# The old DeviceAuthorization middleware only treated a canonical 32-char
+# lowercase hex pairing id as a public route; any other pairing path went
+# through the device-bearer check before the handler ran.
+PAIRING_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
 _PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("POST", re.compile(r"^/api/lightious/v1/pairings$"), "create_pairing"),
     ("GET", re.compile(r"^/api/lightious/v1/pairings/(?P<id>[^/]+)$"), "pairing_status"),
@@ -161,9 +166,20 @@ class LighthausApp:
 
         if action == "create_pairing":
             return self.create_pairing(body)
-        if action == "pairing_status":
-            return self.pairing_status(params["id"], normalized_headers)
-        if action == "activate_pairing":
+        if action in {"pairing_status", "activate_pairing"}:
+            if not PAIRING_ID_RE.fullmatch(params["id"]):
+                # Mirror the old allowlist ordering: a malformed pairing id is
+                # not a public pairing route, so it needs a device bearer first
+                # and then fails the handler's poll-secret check.
+                if self.authenticate_device(normalized_headers) is None:
+                    return error_response(
+                        401,
+                        "Invalid device credential.",
+                        headers={"WWW-Authenticate": BEARER_INVALID_HEADER},
+                    )
+                return error_response(401, "Invalid pairing credential.")
+            if action == "pairing_status":
+                return self.pairing_status(params["id"], normalized_headers)
             return self.activate_pairing(params["id"], normalized_headers)
         if action == "media_options":
             return ApiResponse(

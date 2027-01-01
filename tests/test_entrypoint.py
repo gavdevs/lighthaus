@@ -142,6 +142,20 @@ class EntrypointTests(unittest.TestCase):
         self.assertIn("LIGHTHAUS_HMAC_KEY", result.stderr)
         self.assertNotIn("too-short", result.stderr)
 
+    def test_malformed_admin_hash_exits_cleanly_without_traceback(self) -> None:
+        for bad in (
+            "scrypt$a$b$c$d",
+            "scrypt$16384$8$1$c2FsdA",
+            "scrypt$16384$8$1$c2FsdA$aGFzaA$extra",
+        ):
+            self.env["LIGHTHAUS_ADMIN_PASSWORD_HASH"] = bad
+            result = self._run("--check-config")
+            self.assertEqual(result.returncode, 2, bad)
+            self.assertIn("LIGHTHAUS_ADMIN_PASSWORD_HASH", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn("Traceback", result.stdout)
+            self.assertNotIn(bad, result.stdout + result.stderr)
+
     def test_hash_password_module_generates_usable_hash(self) -> None:
         result = subprocess.run(
             [sys.executable, "-m", "lighthaus.hash_password"],

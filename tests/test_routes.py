@@ -150,6 +150,67 @@ class RouteBehaviourTests(ServerTestCase):
                 'Bearer realm="Lightious", error="invalid_token"',
             )
 
+    def test_malformed_pairing_ids_follow_old_access_ordering(self) -> None:
+        malformed = [
+            "not-a-pairing-id",
+            "a" * 31,
+            "a" * 33,
+            "A" * 32,
+            "g" * 32,
+        ]
+        from lighthaus import crypto as crypto_module
+
+        poll_secret = crypto_module.generate_poll_secret()
+        for pairing_id in malformed:
+            for method, path in (
+                ("GET", f"/api/lightious/v1/pairings/{pairing_id}"),
+                ("POST", f"/api/lightious/v1/pairings/{pairing_id}/activate"),
+            ):
+                status, headers, payload = self.request_json(method, path)
+                self.assertEqual(status, 401, f"{method} {path}")
+                self.assertEqual(payload, {"error": "Invalid device credential."}, path)
+                self.assertEqual(
+                    headers["WWW-Authenticate"],
+                    'Bearer realm="Lightious", error="invalid_token"',
+                )
+
+                status, headers, payload = self.request_json(
+                    method, path, headers={"Authorization": f"Bearer {poll_secret}"}
+                )
+                self.assertEqual(status, 401, f"{method} {path}")
+                self.assertEqual(payload, {"error": "Invalid device credential."}, path)
+                self.assertEqual(
+                    headers["WWW-Authenticate"],
+                    'Bearer realm="Lightious", error="invalid_token"',
+                )
+
+                status, headers, payload = self.request_json(
+                    method, path, headers=self.headers
+                )
+                self.assertEqual(status, 401, f"{method} {path}")
+                self.assertEqual(payload, {"error": "Invalid pairing credential."}, path)
+
+        canonical_unknown = "0" * 32
+        status, _, payload = self.request_json(
+            "GET", f"/api/lightious/v1/pairings/{canonical_unknown}"
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload, {"error": "Invalid pairing credential."})
+        status, _, payload = self.request_json(
+            "GET",
+            f"/api/lightious/v1/pairings/{canonical_unknown}",
+            headers={"Authorization": f"Bearer {poll_secret}"},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(payload, {"error": "Pairing not found."})
+        status, _, payload = self.request_json(
+            "POST",
+            f"/api/lightious/v1/pairings/{canonical_unknown}/activate",
+            headers={"Authorization": f"Bearer {poll_secret}"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload, {"error": "Pairing is not approved or has expired."})
+
     def test_response_never_contains_bearer_or_secrets(self) -> None:
         pairing_bearer = crypto.generate_device_bearer()
         status, _, payload = self.request_json(

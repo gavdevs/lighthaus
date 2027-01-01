@@ -75,6 +75,29 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 Config.from_env(env)
 
+    def test_admin_hash_malformed_part_counts_raise_config_error(self) -> None:
+        from lighthaus.passwords import _b64encode, parse_scrypt_hash
+
+        salt = _b64encode(b"\x05" * 16)
+        digest = _b64encode(b"\x06" * 32)
+        positional = f"scrypt$16384$8$1${salt}${digest}"
+        n, r, p, parsed_salt, parsed_digest = parse_scrypt_hash(positional)
+        self.assertEqual((n, r, p), (16384, 8, 1))
+        self.assertEqual(parsed_salt, b"\x05" * 16)
+        self.assertEqual(parsed_digest, b"\x06" * 32)
+
+        malformed = (
+            "scrypt$a$b$c$d",
+            "scrypt$16384$8$1$c2FsdA",
+            "scrypt$16384$8$1$c2FsdA$aGFzaA$extra",
+            f"scrypt$nope$8$1${salt}${digest}",
+        )
+        for bad in malformed:
+            with self.assertRaises(ConfigError, msg=bad):
+                env = valid_env()
+                env["LIGHTHAUS_ADMIN_PASSWORD_HASH"] = bad
+                Config.from_env(env)
+
     def test_urls_validated(self) -> None:
         bad_urls = [
             "tubehaus:3000",
