@@ -144,6 +144,16 @@ class TubeHausClientTests(unittest.TestCase):
             TubeHausResponse(status=200, body=b"<html>nope</html>").json()
         self.assertNotIn("<html>", str(context.exception))
 
+    def test_invalid_json_error_does_not_retain_upstream_body(self) -> None:
+        body = b"<html>secret-upstream-body</html>"
+        with self.assertRaises(TubeHausError) as context:
+            TubeHausResponse(status=200, body=body).json()
+        exc = context.exception
+        self.assertNotIn("secret-upstream-body", str(exc))
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertFalse(hasattr(exc, "doc"))
+
     def test_path_traversal_and_off_origin_paths_rejected(self) -> None:
         client = TubeHausClient(self.fake.url, backoff=0)
         for bad in (

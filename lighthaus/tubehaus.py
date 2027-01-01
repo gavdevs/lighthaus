@@ -41,8 +41,12 @@ class TubeHausResponse:
             return None
         try:
             return json.loads(self.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise TubeHausError("TubeHaus returned an invalid JSON response.") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            # Raise outside the except block so neither __cause__ nor
+            # __context__ retains the JSONDecodeError (whose .doc holds the
+            # upstream body).
+            pass
+        raise TubeHausError("TubeHaus returned an invalid JSON response.") from None
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):

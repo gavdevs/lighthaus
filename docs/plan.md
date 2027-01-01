@@ -49,7 +49,7 @@ From the LP3 app `~/Projects/light/lightious` (0.4.0) and server fork
   - `GET /api/lightious/v1/channels/:ucid/videos`
   - `GET /api/lightious/v1/channels/:ucid/search`
   - `GET /api/lightious/v1/videos/:id`
-  - `GET` + `OPTIONS /api/lightious/v1/media`
+  - `GET` + `HEAD` + `OPTIONS /api/lightious/v1/media`
 - `sync` returns `deviceId, account, revision, mode, channelFeedLimit, hideWatched,
   blockedVideoIds, items, channels, playlists` (playlists embed their items). `/sync`
   is the app's source of truth; the server never pushes.
@@ -142,8 +142,9 @@ Decisions:
      `/api/lightious/v1/pairings/[0-9a-f]{32}` (GET/HEAD) and
      `/api/lightious/v1/pairings/[0-9a-f]{32}/activate` (POST) are public pairing routes;
      any other `/api/lightious/v1/*` path (including a malformed pairing id) requires a
-     device bearer first and then falls through to the handler or 404. `OPTIONS` stays
-     public. `POST /pairings` abuse throttling (429 + `Retry-After`) from the old fork is
+     device bearer first and then falls through to the handler or 404. `/api/lightious/v1/media`
+     GET/HEAD goes through the media-capability path (never the device bearer), and
+     `OPTIONS` stays public. `POST /pairings` abuse throttling (429 + `Retry-After`) from the old fork is
      not ported in ticket 1.
 6. **Media URLs are capabilities, never TubeHaus URLs.** HMAC-SHA256 over device, video,
    kind (audio/video/muxed), selected format, issue/expiry. The `/media` handler verifies

@@ -142,6 +142,29 @@ class EntrypointTests(unittest.TestCase):
         self.assertIn("LIGHTHAUS_HMAC_KEY", result.stderr)
         self.assertNotIn("too-short", result.stderr)
 
+    def test_malformed_bracket_urls_exit_cleanly_without_traceback(self) -> None:
+        cases = [
+            ("LIGHTHAUS_TUBEHAUS_URL", "http://[::1"),
+            ("LIGHTHAUS_TUBEHAUS_URL", "http://[bad]:3000"),
+            ("LIGHTHAUS_PUBLIC_URL", "https://[bad"),
+        ]
+        for name, url in cases:
+            env = self.env.copy()
+            env[name] = url
+            result = subprocess.run(
+                [sys.executable, "-m", "lighthaus", "--check-config"],
+                cwd=self.repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 2, (name, url, result.stderr))
+            self.assertIn(name, result.stderr)
+            self.assertNotIn(url, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn("Traceback", result.stdout)
+
     def test_malformed_admin_hash_exits_cleanly_without_traceback(self) -> None:
         for bad in (
             "scrypt$a$b$c$d",

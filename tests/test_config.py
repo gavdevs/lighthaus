@@ -136,6 +136,22 @@ class ConfigTests(unittest.TestCase):
         env["LIGHTHAUS_PUBLIC_URL"] = "http://localhost:8096"
         self.assertEqual(Config.from_env(env).public_url, "http://localhost:8096")
 
+    def test_malformed_bracket_urls_raise_config_error(self) -> None:
+        cases = [
+            ("LIGHTHAUS_TUBEHAUS_URL", "http://[::1"),
+            ("LIGHTHAUS_TUBEHAUS_URL", "http://[bad]:3000"),
+            ("LIGHTHAUS_PUBLIC_URL", "https://[bad"),
+        ]
+        for name, url in cases:
+            env = valid_env()
+            env[name] = url
+            with self.assertRaises(ConfigError, msg=url) as context:
+                Config.from_env(env)
+            message = str(context.exception)
+            self.assertIn(name, message)
+            self.assertNotIn(url, message)
+            self.assertNotIn("[", message)
+
     def test_port_bind_label_and_ttl_validation(self) -> None:
         cases = {
             "LIGHTHAUS_PORT": ["0", "65536", "abc", " 80"],

@@ -84,15 +84,20 @@ def _validate_admin_hash(value: str) -> str:
 def _validate_http_url(value: str, name: str, *, allow_http_local: bool) -> str:
     if value != value.strip() or _CONTROL_RE.search(value) or any(ch.isspace() for ch in value):
         raise ConfigError(f"{name} must be an absolute URL without whitespace.")
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ConfigError(f"{name} must be a valid absolute URL.") from None
     scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not parsed.hostname:
+    if scheme not in {"http", "https"} or not hostname:
         raise ConfigError(f"{name} must be an absolute http(s) URL.")
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError(f"{name} must not embed credentials.")
     if parsed.query or parsed.fragment:
         raise ConfigError(f"{name} must not include a query string or fragment.")
-    hostname = parsed.hostname.lower()
+    hostname = hostname.lower()
     if scheme == "http" and not allow_http_local:
         raise ConfigError(f"{name} must use HTTPS.")
     if scheme == "http" and allow_http_local:
@@ -101,10 +106,6 @@ def _validate_http_url(value: str, name: str, *, allow_http_local: bool) -> str:
             raise ConfigError(
                 f"{name} must be an absolute HTTPS URL (HTTP is allowed for localhost or loopback development)."
             )
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ConfigError(f"{name} has an invalid port.") from exc
     if port is not None and not (1 <= port <= 65535):
         raise ConfigError(f"{name} has an invalid port.")
     path = parsed.path.rstrip("/")
@@ -115,17 +116,18 @@ def _validate_http_url(value: str, name: str, *, allow_http_local: bool) -> str:
 def _validate_tubehaus_url(value: str) -> str:
     if value != value.strip() or _CONTROL_RE.search(value) or any(ch.isspace() for ch in value):
         raise ConfigError("LIGHTHAUS_TUBEHAUS_URL must be an absolute URL without whitespace.")
-    parsed = urlsplit(value)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ConfigError("LIGHTHAUS_TUBEHAUS_URL must be a valid absolute URL.") from None
+    if parsed.scheme.lower() not in {"http", "https"} or not hostname:
         raise ConfigError("LIGHTHAUS_TUBEHAUS_URL must be an absolute http(s) URL.")
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError("LIGHTHAUS_TUBEHAUS_URL must not embed credentials.")
     if parsed.query or parsed.fragment:
         raise ConfigError("LIGHTHAUS_TUBEHAUS_URL must not include a query string or fragment.")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ConfigError("LIGHTHAUS_TUBEHAUS_URL has an invalid port.") from exc
     if port is not None and not (1 <= port <= 65535):
         raise ConfigError("LIGHTHAUS_TUBEHAUS_URL has an invalid port.")
     path = parsed.path.rstrip("/")

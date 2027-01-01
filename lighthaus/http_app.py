@@ -18,6 +18,11 @@ from .store import LightiousStore
 from .timestamps import format_timestamp, parse_timestamp, utcnow
 
 MAX_JSON_BODY_BYTES = 4096
+# Hard cap on any request body we are willing to frame on the socket. Larger
+# declared bodies are rejected and the connection is closed so unread bytes can
+# never be parsed as a following request.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 API_PREFIX = "/api/lightious/v1"
 
@@ -48,6 +53,7 @@ PAIRING_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("POST", re.compile(r"^/api/lightious/v1/pairings$"), "create_pairing"),
     ("GET", re.compile(r"^/api/lightious/v1/pairings/(?P<id>[^/]+)$"), "pairing_status"),
+    ("HEAD", re.compile(r"^/api/lightious/v1/pairings/(?P<id>[^/]+)$"), "pairing_status"),
     (
         "POST",
         re.compile(r"^/api/lightious/v1/pairings/(?P<id>[^/]+)/activate$"),
@@ -72,6 +78,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     ("GET", re.compile(r"^/api/lightious/v1/videos/(?P<id>[^/]+)$"), "video"),
     ("GET", re.compile(r"^/api/lightious/v1/media$"), "media"),
+    ("HEAD", re.compile(r"^/api/lightious/v1/media$"), "media"),
     ("OPTIONS", re.compile(r"^/api/lightious/v1/media$"), "media_options"),
 )
 
@@ -140,12 +147,18 @@ class LighthausApp:
 
     def match(self, method: str, path: str):
         method_upper = method.upper()
-        for route_method, pattern, action in _PATTERNS:
-            if route_method != method_upper:
-                continue
-            match = pattern.match(path)
-            if match:
-                return action, match.groupdict()
+        # HEAD mirrors GET routing the way the old server did, while explicit
+        # HEAD entries keep media and pairing classification unambiguous.
+        methods = (method_upper,)
+        if method_upper == "HEAD":
+            methods = ("HEAD", "GET")
+        for wanted in methods:
+            for route_method, pattern, action in _PATTERNS:
+                if route_method != wanted:
+                    continue
+                match = pattern.match(path)
+                if match:
+                    return action, match.groupdict()
         return None
 
     def handle(
@@ -201,7 +214,9 @@ class LighthausApp:
             )
         if action == "media":
             # Ticket 5 replaces this with signed-capability verification and the
-            # streaming Range proxy. Until then keep the old error shape.
+            # streaming Range proxy. Until then keep the old error shape. Both
+            # GET and HEAD land here, matching the old MediaCapability access
+            # class (never the device-bearer check).
             return error_response(
                 401,
                 "Invalid or expired media capability.",
@@ -385,17 +400,72 @@ class LighthausRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         parsed = urlsplit(self.path)
-        body = b""
-        if method in {"POST", "PUT", "PATCH"}:
-            try:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-            except ValueError:
-                length = 0
-            if length > 0:
-                body = self.rfile.read(min(length, 64 * 1024))
+        body, framing_error = self._read_request_body(method)
+        if framing_error is not None:
+            self._send(framing_error, method)
+            return
         headers = {key: value for key, value in self.headers.items()}
         response = self.server.app.handle(method, parsed.path, headers=headers, body=body)
         self._send(response, method)
+
+    @staticmethod
+    def _parse_content_length(values: list[str]) -> tuple[int | None, bool]:
+        """Return (length, valid). Multiple identical values are tolerated."""
+        tokens: list[str] = []
+        for value in values:
+            for part in value.split(","):
+                tokens.append(part.strip())
+        if not tokens or any(not _DIGITS_RE.fullmatch(token) for token in tokens):
+            return None, False
+        if len(set(tokens)) != 1:
+            return None, False
+        normalized = tokens[0].lstrip("0") or "0"
+        if len(normalized) > len(str(MAX_REQUEST_BODY_BYTES)):
+            return None, True
+        length = int(normalized)
+        if length > MAX_REQUEST_BODY_BYTES:
+            return None, True
+        return length, True
+
+    def _read_request_body(self, method: str) -> tuple[bytes, ApiResponse | None]:
+        if self.headers.get_all("Transfer-Encoding"):
+            # Chunked and any other transfer coding are unsupported; the body
+            # framing is unknown, so the connection must not be reused.
+            self.close_connection = True
+            return b"", error_response(400, "Unsupported Transfer-Encoding.")
+
+        length_values = self.headers.get_all("Content-Length") or []
+        if not length_values:
+            length = 0
+        else:
+            length, valid = self._parse_content_length(length_values)
+            if not valid:
+                self.close_connection = True
+                return b"", error_response(400, "Invalid Content-Length.")
+            if length is None:
+                self.close_connection = True
+                return b"", error_response(400, "Request body is too large.")
+
+        if length == 0:
+            return b"", None
+
+        chunks: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                self.close_connection = True
+                return b"", error_response(400, "Incomplete request body.")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_body = b"".join(chunks)
+
+        # Only JSON-mutating methods hand the body to the application; bodies
+        # on GET/HEAD/DELETE/OPTIONS are still consumed so keep-alive framing
+        # stays synchronized.
+        if method in {"POST", "PUT", "PATCH"}:
+            return raw_body, None
+        return b"", None
 
     def _send(self, response: ApiResponse, method: str) -> None:
         status = response.status
@@ -414,6 +484,8 @@ class LighthausRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", response.headers.get("Cache-Control", "no-store"))
         self.send_header("Content-Length", str(len(payload_bytes)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if method != "HEAD" and payload_bytes:
             self.wfile.write(payload_bytes)

@@ -1,3 +1,4 @@
+import socket
 import unittest
 
 from lighthaus import crypto
@@ -247,6 +248,190 @@ class RouteBehaviourTests(ServerTestCase):
         self.assertEqual(status, 200)
         self.assertNotIn(self.config.hmac_key, str(sync_payload))
         self.assertNotIn(self.bearer, str(sync_payload))
+
+
+class RequestFramingTests(ServerTestCase):
+    """Raw-socket regression tests for HTTP/1.1 keep-alive body framing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.profile_id = self.seed_profile("a" * 32, account_label="Lightious")
+        self.bearer = crypto.generate_device_bearer()
+        self.seed_device("d" * 32, self.profile_id, self.bearer)
+
+    def raw_exchange(self, payload: bytes) -> bytes:
+        chunks: list[bytes] = []
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(payload)
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except ConnectionResetError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def test_get_with_body_is_consumed_and_connection_stays_synced(self) -> None:
+        second = (
+            "GET /api/lightious/v1/feed HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {self.bearer}\r\n"
+            "\r\n"
+        )
+        first = (
+            "GET /api/lightious/v1/feed HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {self.bearer}\r\n"
+            "Content-Length: 4\r\n"
+            "\r\n"
+            "junk"
+        )
+        raw = self.raw_exchange((first + second).encode("ascii"))
+        self.assertEqual(raw.count(b"HTTP/1.1 "), 2, raw)
+        self.assertEqual(raw.count(b"403 Forbidden"), 2, raw)
+        self.assertNotIn(b"501", raw)
+        self.assertNotIn(b"Connection: close", raw)
+
+    def test_oversized_post_is_rejected_closed_and_not_parsed_as_next_request(self) -> None:
+        body = b"x" * 70_000
+        request = (
+            "POST /api/lightious/v1/pairings HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "\r\n"
+        ).encode("ascii") + body + (
+            "GET /api/lightious/v1/feed HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "\r\n"
+        ).encode("ascii")
+        raw = self.raw_exchange(request)
+        self.assertEqual(raw.count(b"HTTP/1.1 "), 1, raw)
+        self.assertIn(b"400 Bad Request", raw)
+        self.assertIn(b"Connection: close", raw)
+
+    def test_malformed_content_length_rejected_and_connection_closed(self) -> None:
+        cases = [
+            b"Content-Length: -5\r\n",
+            b"Content-Length: abc\r\n",
+            b"Content-Length: 1\r\nContent-Length: 2\r\n",
+            b"Content-Length: 1, 2\r\n",
+            b"Content-Length: 1.5\r\n",
+        ]
+        for header in cases:
+            request = (
+                b"GET /api/lightious/v1/feed HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + header
+                + b"\r\n"
+            )
+            raw = self.raw_exchange(request)
+            self.assertEqual(raw.count(b"HTTP/1.1 "), 1, (header, raw))
+            self.assertIn(b"400 Bad Request", raw, (header, raw))
+            self.assertIn(b"Connection: close", raw, (header, raw))
+            self.assertNotIn(b"403 Forbidden", raw, (header, raw))
+
+    def test_chunked_transfer_encoding_rejected_and_connection_closed(self) -> None:
+        request = (
+            b"POST /api/lightious/v1/pairings HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n"
+            b"GET /api/lightious/v1/feed HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"\r\n"
+        )
+        raw = self.raw_exchange(request)
+        self.assertEqual(raw.count(b"HTTP/1.1 "), 1, raw)
+        self.assertIn(b"400 Bad Request", raw)
+        self.assertIn(b"Connection: close", raw)
+
+    def test_normal_post_body_is_read_exactly_and_keep_alive_continues(self) -> None:
+        body = b'{"deviceLabel":"Phone","deviceBearerDigest":"' + b"a" * 64 + b'"}'
+        first = (
+            "POST /api/lightious/v1/pairings HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "\r\n"
+        ).encode("ascii") + body
+        second = (
+            "GET /api/lightious/v1/feed HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {self.bearer}\r\n"
+            "\r\n"
+        ).encode("ascii")
+        raw = self.raw_exchange(first + second)
+        self.assertEqual(raw.count(b"HTTP/1.1 "), 2, raw)
+        self.assertIn(b"201 Created", raw)
+        self.assertIn(b"403 Forbidden", raw)
+        self.assertNotIn(b"Connection: close", raw)
+
+
+class HeadAccessClassificationTests(ServerTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.profile_id = self.seed_profile("a" * 32, account_label="Lightious")
+        self.bearer = crypto.generate_device_bearer()
+        self.seed_device("d" * 32, self.profile_id, self.bearer)
+
+    def test_head_pairing_status_is_public_with_poll_secret(self) -> None:
+        status, _, payload = self.request_json(
+            "POST",
+            "/api/lightious/v1/pairings",
+            body={
+                "deviceLabel": "Phone",
+                "deviceBearerDigest": crypto.device_bearer_digest(
+                    crypto.generate_device_bearer()
+                ),
+            },
+        )
+        self.assertEqual(status, 201)
+        status, headers, raw = self.request(
+            "HEAD",
+            f"/api/lightious/v1/pairings/{payload['pairingId']}",
+            headers={"Authorization": f"Bearer {payload['pollSecret']}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertNotEqual(int(headers["Content-Length"]), 0)
+
+    def test_head_media_uses_media_capability_path(self) -> None:
+        status, headers, raw = self.request(
+            "HEAD",
+            "/api/lightious/v1/media",
+            headers={"Authorization": f"Bearer {self.bearer}"},
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(raw, b"")
+        self.assertEqual(
+            headers["WWW-Authenticate"],
+            'Bearer realm="Lightious media", error="invalid_token"',
+        )
+
+    def test_head_fixed_discovery_route_requires_device_then_forbids(self) -> None:
+        status, headers, raw = self.request("HEAD", "/api/lightious/v1/feed")
+        self.assertEqual(status, 401)
+        self.assertEqual(raw, b"")
+        self.assertEqual(
+            headers["WWW-Authenticate"],
+            'Bearer realm="Lightious", error="invalid_token"',
+        )
+        status, _, raw = self.request(
+            "HEAD",
+            "/api/lightious/v1/feed",
+            headers={"Authorization": f"Bearer {self.bearer}"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(raw, b"")
 
 
 if __name__ == "__main__":
