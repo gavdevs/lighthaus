@@ -299,18 +299,19 @@ class RequestFramingTests(ServerTestCase):
         self.assertNotIn(b"Connection: close", raw)
 
     def test_oversized_post_is_rejected_closed_and_not_parsed_as_next_request(self) -> None:
-        body = b"x" * 70_000
+        # Declare 70 KiB but send only a few bytes: the server must reject on
+        # the declared length without waiting for or parsing the rest.
         request = (
-            "POST /api/lightious/v1/pairings HTTP/1.1\r\n"
-            "Host: 127.0.0.1\r\n"
-            "Content-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "\r\n"
-        ).encode("ascii") + body + (
-            "GET /api/lightious/v1/feed HTTP/1.1\r\n"
-            "Host: 127.0.0.1\r\n"
-            "\r\n"
-        ).encode("ascii")
+            b"POST /api/lightious/v1/pairings HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 70000\r\n"
+            b"\r\n"
+            b"xxxx"
+            b"GET /api/lightious/v1/feed HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"\r\n"
+        )
         raw = self.raw_exchange(request)
         self.assertEqual(raw.count(b"HTTP/1.1 "), 1, raw)
         self.assertIn(b"400 Bad Request", raw)
@@ -336,6 +337,19 @@ class RequestFramingTests(ServerTestCase):
             self.assertIn(b"400 Bad Request", raw, (header, raw))
             self.assertIn(b"Connection: close", raw, (header, raw))
             self.assertNotIn(b"403 Forbidden", raw, (header, raw))
+
+    def test_post_media_is_deny_404_without_bearer_check(self) -> None:
+        request = (
+            b"POST /api/lightious/v1/media HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 0\r\n"
+            b"\r\n"
+        )
+        raw = self.raw_exchange(request)
+        self.assertEqual(raw.count(b"HTTP/1.1 "), 1, raw)
+        self.assertIn(b"404", raw)
+        self.assertIn(b"Not found.", raw)
+        self.assertNotIn(b"Invalid device credential", raw)
 
     def test_chunked_transfer_encoding_rejected_and_connection_closed(self) -> None:
         request = (

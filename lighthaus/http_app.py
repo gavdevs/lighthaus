@@ -174,6 +174,10 @@ class LighthausApp:
         }
         matched = self.match(method, path)
         if matched is None:
+            if path == f"{API_PREFIX}/media" and method.upper() != "OPTIONS":
+                # Old allowlist: media methods other than GET/HEAD/OPTIONS are
+                # Deny -> hide_route 404, never the device-bearer check.
+                return error_response(404, "Not found.")
             if (
                 (path.startswith(f"{API_PREFIX}/") or path == API_PREFIX)
                 and method.upper() != "OPTIONS"

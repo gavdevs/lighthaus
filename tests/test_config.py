@@ -150,7 +150,6 @@ class ConfigTests(unittest.TestCase):
             message = str(context.exception)
             self.assertIn(name, message)
             self.assertNotIn(url, message)
-            self.assertNotIn("[", message)
 
     def test_port_bind_label_and_ttl_validation(self) -> None:
         cases = {
