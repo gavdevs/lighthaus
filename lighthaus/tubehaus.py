@@ -137,7 +137,9 @@ class TubeHausClient:
         attempts = self.max_retries + 1 if method_upper in {"GET", "HEAD"} else 1
         request = urllib.request.Request(url, method=method_upper, headers=request_headers)
         last_error: TubeHausError | None = None
+        error: TubeHausError | None = None
         for attempt in range(attempts):
+            error = None
             try:
                 with self._opener.open(request, timeout=timeout or self.timeout) as response:
                     status = response.status
@@ -163,7 +165,7 @@ class TubeHausClient:
                     self._sleep_before_retry(attempt)
                     continue
                 if status == 404:
-                    error: TubeHausError | None = TubeHausError(
+                    error = TubeHausError(
                         "TubeHaus resource was not found.", status=status
                     )
                 else:
@@ -185,7 +187,8 @@ class TubeHausClient:
             # Raised outside every except block so neither __cause__ nor
             # __context__ (for URLError/HTTPError, whose .url/.headers carry
             # upstream details) is retained on the sanitized error.
-            raise error
+            if error is not None:
+                raise error
         raise last_error or TubeHausError("TubeHaus request failed.")
 
     def _sleep_before_retry(self, attempt: int) -> None:

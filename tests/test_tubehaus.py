@@ -193,6 +193,8 @@ class TubeHausClientTests(unittest.TestCase):
         with self.assertRaises(TubeHausError) as context:
             client.get_json("/api/v1/stats")
         self.assertNotIn("evil.example", str(context.exception))
+        self.assertIsNone(context.exception.__cause__)
+        self.assertIsNone(context.exception.__context__)
 
     def test_constructor_validates_base_url(self) -> None:
         for bad in (

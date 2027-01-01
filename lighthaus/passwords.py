@@ -14,7 +14,9 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SCRYPT_SALT_BYTES = 16
 MIN_SCRYPT_N = 16384
-MAX_SCRYPT_N = 1 << 20
+# 65536 is the largest power of two OpenSSL's 64 MiB scrypt budget can hold
+# even at r=8, p=1; _scrypt_memory_cost enforces the actual combination.
+MAX_SCRYPT_N = 1 << 16
 MIN_SCRYPT_R = 8
 MIN_SCRYPT_P = 1
 MAX_SCRYPT_P = 16
